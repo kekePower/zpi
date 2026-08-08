@@ -22,7 +22,7 @@ mkdir -p "$test_home" || exit 1
 
 version_output=$(HOME="$test_home" "$repo_dir/zpi" --version 2>&1) || \
     fail 'version failed before initialization' || exit 1
-[[ "$version_output" == *'0.1.0'* ]] || fail 'version output omitted 0.1.0' || exit 1
+[[ "$version_output" == *'0.2.0'* ]] || fail 'version output omitted 0.2.0' || exit 1
 
 help_output=$(HOME="$test_home" "$repo_dir/zpi" help 2>&1) || \
     fail 'help failed before initialization' || exit 1
