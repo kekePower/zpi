@@ -24,9 +24,11 @@ You can read more in the Wiki.
 
 ## Getting Started
 
-To start using zpi, simply run the `zpi init` command to initialize the tool. zpi will guide you through the setup process and create the required configuration files.
+Install `jq`, `unzip` (including `zipinfo`), either `curl`, `wget`, or `wget2`, and a SHA-256 tool (`sha256sum` or `shasum`). Then run `zpi init`. zpi will guide you through setup, create the required configuration files, and offer to use `$HOME/bin/zpi` as the command path.
 
-Use the search function on **[the zrep website](https://zrep.kekepower.com)** to find useful scripts until a search function is added to the `zpi` script some time in the future.
+Package metadata must include the SHA-256 digest of the published archive. zpi verifies that digest before inspecting or extracting a download.
+
+Use `zpi search <search term>` or **[the zrep website](https://zrep.kekepower.com)** to find useful scripts.
 
 Once initialized, you can explore and install packages using commands like `zpi install <author/package>`, `zpi list`, and `zpi enable <author/package>`.
 

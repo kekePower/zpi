@@ -5,6 +5,6 @@ declare -A theme_colors=(
     [debug]="red"
     [other]="bold_yellow"
     [sub]="magenta"
-    [main]="white green_bg" # Combining colors for 'main'
+    [main]="white_on_green"
     [help]="bold_green"
 )

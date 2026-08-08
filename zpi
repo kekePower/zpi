@@ -6,6 +6,7 @@ VERSION="0.1.0" # Sat-2025-05-18
 ZREP="Zrep Package Installer"
 # Define the default path to .zreprc
 ZREP_CONFIG="${HOME}/.zreprc"
+typeset -gA config
 
 function zrep_fpath() {
     local base_dir="${1}"
@@ -44,11 +45,6 @@ function zrep_fpath() {
     fi
 }
 
-if [[ ${1} != "init" ]]; then
-        zrep_fpath ${HOME}/.zrep/functions
-        autoload -Uz zini
-fi
-
 # Define a list of colors available to use in themes
 typeset -A base_colors=(
     [green]="\033[0;32m"
@@ -81,25 +77,44 @@ typeset -A base_colors=(
     [italic]="\033[3m"
 )
 
-# Define the global associative array to hold the current theme
-declare -A current_theme
+# Define the global associative array and a built-in fallback theme. Keeping a
+# usable theme in the executable lets `zpi help` and `zpi version` work before
+# the installation directory has been initialized.
+typeset -gA current_theme=(
+    [std]="green"
+    [info]="yellow"
+    [debug]="red"
+    [other]="bold_yellow"
+    [sub]="magenta"
+    [main]="white_on_green"
+    [help]="bold_green"
+)
 
 function zrep_load_theme() {
-  local theme_name="$1"
-  local theme_file="/home/stig/.zrep/themes/${theme_name}"
+    emulate -L zsh
+    local theme_name="${1:-classic}"
+    local theme_dir="${config[main_zrep_install_dir]}/themes"
+    local theme_file="${theme_dir}/${theme_name}"
 
-  if [[ ! -f "$theme_file" ]]; then
-    echo "Error: Theme file for '${theme_name}' not found. Falling back to the 'classic' theme."
-    theme_file="/home/stig/.zrep/themes/classic"
-  fi
+    if [[ ! -f "$theme_file" ]]; then
+        [[ "$theme_name" == "classic" ]] || \
+            print -u2 -r -- "Theme '${theme_name}' not found; using classic."
+        theme_file="${theme_dir}/classic"
+    fi
 
-  # Source the theme file, which should define 'theme_colors'
-  source "$theme_file"
+    # The built-in theme remains active when no theme file is available.
+    [[ -f "$theme_file" ]] || return 0
 
-  # Copy 'theme_colors' to 'current_theme'
-  for key value in ${(kv)theme_colors}; do
-    current_theme[$key]="$value"
-  done
+    typeset -A theme_colors=()
+    source "$theme_file" || {
+        print -u2 -r -- "Unable to load theme: ${theme_file}"
+        return 1
+    }
+
+    local key value
+    for key value in ${(kv)theme_colors}; do
+        current_theme[$key]="$value"
+    done
 }
 
 function zrep_main_version_string() {
@@ -107,11 +122,11 @@ function zrep_main_version_string() {
 }
 
 function zrep_version() {
-  zrep_msg info "\nCreated by kekePower - 2024"
+  zrep_msg info "\nCreated by kekePower - 2024-present"
   zrep_msg info "License: MIT"
-  zrep_msg info "https://git.kekepower.com/kekePower/zpi/"
+  zrep_msg info "https://github.com/kekePower/zpi"
   zrep_msg info "Please see '${base_colors[${current_theme[help]}]}${ZSH_SCRIPT:t} help${base_colors[end]}${base_colors[${current_theme[info]}]}' for more info${base_colors[end]}"
-  exit
+  return 0
 }
 
 # This function is used to display messages and use colors
@@ -138,58 +153,68 @@ function zrep_msg() {
 #################################################################################################
 # Function to URL-encode strings in Zsh
 function zrep_search_url_encode() {
-    local string="${1}"
-    local strlen=${#string}
-    local encoded=""
+    emulate -L zsh
+    unsetopt multibyte
 
-    for (( pos=0 ; pos<strlen ; pos++ )); do
+    local string="$1"
+    local encoded=""
+    local c o pos
+
+    for (( pos=0; pos<${#string}; pos++ )); do
         c=${string:$pos:1}
         case "$c" in
-            [-_.~a-zA-Z0-9] ) o="${c}" ;;
-            * )               printf -v o '%%%02x' "'$c"
+            [-_.~a-zA-Z0-9]) o="$c" ;;
+            *) printf -v o '%%%02X' "'$c" ;;
         esac
-        encoded+="${o}"
+        encoded+="$o"
     done
 
-    echo "${encoded}"
-    # This will output the URL-encoded string
+    print -r -- "$encoded"
 }
 
 # Function to perform a search query and process JSON response
 function zrep_search() {
-    local searchTerm="${@}"
+    emulate -L zsh
+    setopt pipefail
 
-    local encodedSearch=$(zrep_search_url_encode "${searchTerm}")
+    local search_term="$*"
+    local encoded_search response json_type
 
-    # Use the global_repo_url from the config associative array
-    local response=$(curl -s -A "${ZSH_SCRIPT:t} ${VERSION} (curl)" "${config[global_repo_url]}/find.php?s=${encodedSearch}")
+    [[ -n "$search_term" ]] || {
+        zrep_msg debug "Search term cannot be empty."
+        return 1
+    }
 
-    # Determine if the JSON response is an object indicating "No scripts found"
-    local jsonType=$(echo "$response" | jq -r 'type')
+    encoded_search=$(zrep_search_url_encode "$search_term") || return 1
+    response=$(zrep_global_downloader \
+        "${config[global_repo_url]}/find.php?s=${encoded_search}") || return 1
+    json_type=$(jq -er 'type' <<< "$response") || {
+        zrep_msg debug "Repository returned invalid JSON."
+        return 1
+    }
 
     zrep_msg std "\nSearch results:"
-    if [[ "$jsonType" == "object" ]]; then
-        # Assuming an object type indicates a message field exists
-        local message=$(echo "$response" | jq -r '.message')
-        echo "$message"
-        return 0
-    elif [[ "$jsonType" == "array" ]]; then
-        # It's an array, process each item
-        echo "$response" | jq -c '.[]' | while IFS= read -r line; do
-            local script=$(echo "$line" | jq -r '.script')
-            local description=$(echo "$line" | jq -r '.description')
-            local url=$(echo "$line" | jq -r '.url')
+    case "$json_type" in
+        object)
+            jq -r '.message // .error // "No scripts found"' <<< "$response"
+            ;;
+        array)
+            local line script description url
+            while IFS= read -r line; do
+                script=$(jq -r '.script' <<< "$line") || return 1
+                description=$(jq -r '.description' <<< "$line") || return 1
+                url=$(jq -r '.url' <<< "$line") || return 1
 
-            # You can process these variables further as needed
-            zrep_msg other " * $script"
-            zrep_msg sub " - Description: $description"
-            zrep_msg sub " - $url"
-            # echo "-------------------------------------"
-        done
-    else
-        echo "Unexpected JSON format."
-        return 1
-    fi
+                zrep_msg other " * $script"
+                zrep_msg sub " - Description: $description"
+                zrep_msg sub " - $url"
+            done < <(jq -c '.[]' <<< "$response")
+            ;;
+        *)
+            zrep_msg debug "Unexpected repository response."
+            return 1
+            ;;
+    esac
 }
 
 ############################################################################################
@@ -209,61 +234,128 @@ function zrep_find_string() {
   echo $found
 }
 
-function zrep_check_for_deps() {
-    # Array of required external programs
-    local required_programs=('jq' "${config[global_downloader]}")
+function zrep_read_config() {
+    emulate -L zsh
+    setopt extendedglob
 
-    # Iterate over the array
-    for program in "${required_programs[@]}"; do
-        # Check if the program is available in the system's PATH
-        if ! command -v "$program" &> /dev/null; then
-            # Program not found, display a message
-            echo "Required program not found: $program"
+    local ini_path="${1:-$ZREP_CONFIG}"
+    local current_section=""
+    local line key value composite_key
+
+    [[ -r "$ini_path" ]] || {
+        print -u2 -r -- "Configuration file not found: $ini_path"
+        return 1
+    }
+
+    config=()
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${${line##[[:space:]]#}%%[[:space:]]#}"
+        [[ -z "$line" || "$line" == [\;\#]* ]] && continue
+
+        if [[ "$line" == \[*\] ]]; then
+            current_section="${line[2,-2]}"
+            current_section="${${current_section##[[:space:]]#}%%[[:space:]]#}"
+            [[ -n "$current_section" ]] || {
+                print -u2 -r -- "Invalid empty section in $ini_path"
+                return 1
+            }
+            continue
         fi
+
+        [[ -n "$current_section" && "$line" == *=* ]] || {
+            print -u2 -r -- "Invalid configuration line: $line"
+            return 1
+        }
+
+        key="${line%%=*}"
+        value="${line#*=}"
+        key="${${key##[[:space:]]#}%%[[:space:]]#}"
+        value="${${value##[[:space:]]#}%%[[:space:]]#}"
+        [[ -n "$key" ]] || {
+            print -u2 -r -- "Invalid empty key in $ini_path"
+            return 1
+        }
+
+        composite_key="${current_section}_${key}"
+        config[$composite_key]="$value"
+    done < "$ini_path"
+
+    local required_key
+    for required_key in main_zrep_install_dir global_repo_url global_theme global_downloader; do
+        [[ -n "${config[$required_key]}" ]] || {
+            print -u2 -r -- "Missing configuration value: $required_key"
+            return 1
+        }
     done
+
+    [[ "${config[main_zrep_install_dir]}" == /* && "${config[main_zrep_install_dir]}" != '/' ]] || {
+        print -u2 -r -- "Installation directory must be an absolute path other than '/'."
+        return 1
+    }
+    [[ "${config[global_repo_url]}" == http://* || "${config[global_repo_url]}" == https://* ]] || {
+        print -u2 -r -- "Repository URL must use HTTP or HTTPS."
+        return 1
+    }
+    [[ "${config[global_theme]}" =~ '^[A-Za-z0-9][A-Za-z0-9_-]*$' ]] || {
+        print -u2 -r -- "Invalid theme name: ${config[global_theme]}"
+        return 1
+    }
+
+    config[global_repo_url]="${config[global_repo_url]%/}"
+    case "${config[global_downloader]}" in
+        curl|wget|wget2) ;;
+        *)
+            print -u2 -r -- "Unsupported downloader: ${config[global_downloader]}"
+            return 1
+            ;;
+    esac
 }
 
-# Function to check for required dependencies
-function zrep_check_deps() {
-    local missing_deps=()
-    
-    # Check for jq
-    if ! command -v jq &> /dev/null; then
-        missing_deps+=("jq")
+function zrep_check_for_deps() {
+    emulate -L zsh
+    local -a missing_deps=()
+    local dependency
+
+    for dependency in jq unzip zipinfo; do
+        command -v "$dependency" >/dev/null 2>&1 || missing_deps+=("$dependency")
+    done
+    if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+        missing_deps+=("sha256sum or shasum")
     fi
-    
-    # Check for downloader (curl/wget)
-    if ! command -v curl &> /dev/null && ! command -v wget &> /dev/null; then
-        missing_deps+=("curl or wget")
+
+    if [[ -n "${config[global_downloader]}" ]]; then
+        command -v "${config[global_downloader]}" >/dev/null 2>&1 || \
+            missing_deps+=("${config[global_downloader]}")
+    elif ! command -v curl >/dev/null 2>&1 && \
+         ! command -v wget >/dev/null 2>&1 && \
+         ! command -v wget2 >/dev/null 2>&1; then
+        missing_deps+=("curl, wget, or wget2")
     fi
-    
-    if [[ ${#missing_deps[@]} -ne 0 ]]; then
-        echo "The following dependencies are required but not installed:"
-        for dep in "${missing_deps[@]}"; do
-            echo "  - ${dep}"
-        done
-        echo "Please install them and try again."
+
+    if (( ${#missing_deps} )); then
+        print -u2 -r -- "Missing required dependencies: ${(j:, :)missing_deps}"
         return 1
     fi
-    return 0
+}
+
+# Compatibility wrapper retained for callers of the v0.1.0 function name.
+function zrep_check_deps() {
+    zrep_check_for_deps
 }
 
 # The first step after downloading zrep.
 # Here we create the default file and directory structure
 function zrep_init() {
+    emulate -L zsh
+    setopt extendedglob pipefail
+
     local zshrc_file="${HOME}/.zshrc"
     local zrep_addons="${HOME}/.zrep_addons"
     local install_dir
-    
-    # Check for required dependencies
-    if ! zrep_check_deps; then
-        return 1
-    fi
 
-    # Check if .zreprc exists
-    if [[ ! -f ${ZREP_CONFIG} ]]; then
+    if [[ ! -f "$ZREP_CONFIG" ]]; then
+        zrep_check_for_deps || return 1
         echo "${ZREP_CONFIG} not found. Creating it..."
-        # Prompt user for install directory
         read "install_dir?Enter zpi installation directory [${HOME}/.zrep]: "
         install_dir=${install_dir:-"${HOME}/.zrep"}
         mkdir -p "${install_dir}" || {
@@ -271,17 +363,17 @@ function zrep_init() {
             return 1
         }
         
-        # Choose downloader
         local downloader=""
-        if command -v curl &> /dev/null; then
+        if command -v curl >/dev/null 2>&1; then
             downloader="curl"
-        elif command -v wget &> /dev/null; then
+        elif command -v wget >/dev/null 2>&1; then
             downloader="wget"
+        else
+            downloader="wget2"
         fi
-        
+
         echo "Using ${downloader} for downloads"
 
-        # Write to .zreprc
         cat > "${ZREP_CONFIG}" <<EOF
 [main]
 zrep_install_dir = ${install_dir}
@@ -294,97 +386,52 @@ EOF
         echo "The file '${ZREP_CONFIG}' has been created."
     else
         echo "Loading configuration from ${ZREP_CONFIG}"
-        # Ensure the install directory exists
-        install_dir=${HOME}/.zrep  # Default value
-        if [[ -f ${ZREP_CONFIG} ]]; then
-            # Extract the install directory from the config file if it exists
-            local config_install_dir=$(grep -m 1 '^zrep_install_dir' "${ZREP_CONFIG}" | cut -d'=' -f2 | tr -d '[:space:]')
-            if [[ -n "${config_install_dir}" ]]; then
-                install_dir="${config_install_dir}"
-            fi
-            mkdir -p "${install_dir}" || {
-                echo "Failed to create directory: ${install_dir}"
-                return 1
-            }
-        fi
-        
-        # Load zini if available
-        if [[ -f "${install_dir}/functions/zini/zini" ]]; then
-            fpath=("${install_dir}/functions/zini" $fpath)
-            autoload -Uz zini
-            zini ${ZREP_CONFIG}
-        fi
     fi
 
-    # Create necessary directories
-    local dirs=(
+    zrep_read_config "$ZREP_CONFIG" || return 1
+    zrep_check_for_deps || return 1
+    install_dir="${config[main_zrep_install_dir]}"
+
+    mkdir -p "$install_dir" || {
+        print -u2 -r -- "Failed to create directory: $install_dir"
+        return 1
+    }
+
+    local -a dirs=(
         "${install_dir}/functions"
         "${install_dir}/themes"
         "${install_dir}/packages"
+        "${install_dir}/tmp"
     )
-    
-    for dir in "${dirs[@]}"; do
-        if [[ ! -d "${dir}" ]]; then
-            echo "Creating directory: ${dir}"
-            mkdir -p "${dir}" || {
-                echo "Failed to create directory: ${dir}"
-                return 1
-            }
-        fi
-    done
 
-    # Install zini if not found
-    if [[ ! -f "${install_dir}/functions/zini/zini" ]]; then
-        echo "Installing zini..."
-        mkdir -p "${install_dir}/functions/zini" || {
-            echo "Failed to create directory: ${install_dir}/functions/zini"
+    local dir
+    for dir in "${dirs[@]}"; do
+        mkdir -p "$dir" || {
+            print -u2 -r -- "Failed to create directory: $dir"
             return 1
         }
-        
-        if ! zrep_global_downloader https://raw.githubusercontent.com/kekePower/zini/main/zini -o "${install_dir}/functions/zini/zini"; then
-            echo "Failed to download zini"
-            return 1
-        fi
-        
-        # Add zini to fpath in .zshrc if not already present
-        if ! grep -q "${install_dir}/functions/zini" "${zshrc_file}" 2>/dev/null; then
-            echo "Adding 'zini' path to fpath in ${zshrc_file}"
-            echo "fpath=('${install_dir}/functions/zini' \$fpath)" >> "${zshrc_file}"
-        fi
-        
-        # Ensure zini is loaded
-        fpath=("${install_dir}/functions/zini" $fpath)
-        autoload -Uz zini
-        
-        # Load the config
-        if [[ -f "${ZREP_CONFIG}" ]]; then
-            zini "${ZREP_CONFIG}"
-        fi
-    fi
+    done
 
-    # Create or update the .zrep_addons file
+    [[ -f "${install_dir}/installed.json" ]] || \
+        print -r -- '{}' > "${install_dir}/installed.json"
+
     echo "Configuring zrep addons..."
+    [[ -f "${install_dir}/.addons" ]] || print -r -- 'typeset -a addons=()' > "${install_dir}/.addons"
+
     if [[ ! -f "${zrep_addons}" ]]; then
         echo "Creating file ${zrep_addons}..."
-        touch "${install_dir}/.addons" || {
-            echo "Failed to create: ${install_dir}/.addons"
-            return 1
-        }
-        
         cat > "${zrep_addons}" <<EOF
 # Source the .addons file from the zrep installation directory
-source "${install_dir}/.addons"
+[[ -r "${install_dir}/.addons" ]] && source "${install_dir}/.addons"
 
 # If addons array is defined and not empty, add its elements to fpath
-if [[ -n \${addons[@]} ]]; then
+if (( \${#addons} )); then
     for addon in "\${addons[@]}"; do
-        if [[ -d "\${addon}" ]] && [[ ! " \${fpath[*]} " =~ " \${addon} " ]]; then
-            fpath=("\${addon}" "\${fpath[@]}")  # Prepend the new addon to fpath
+        if [[ -d "\${addon}" ]] && (( \${fpath[(Ie)\$addon]} == 0 )); then
+            fpath=("\${addon}" \$fpath)
         fi
-        autoload -Uz \$(basename "\${addon}")
+        autoload -Uz "\${addon:t}"
     done
-else
-    echo "zpi: No addons enabled. Use 'zpi enable <package>' to enable addons."
 fi
 EOF
         echo "File ${zrep_addons} created and configured."
@@ -392,21 +439,24 @@ EOF
         echo "File ${zrep_addons} already exists. Review manually if update is needed."
     fi
 
-    # Add source to .zshrc if not present
-    if ! grep -q "source \"${zrep_addons}\"" "${zshrc_file}" 2>/dev/null; then
+    local source_line="source \"${zrep_addons}\""
+    if ! grep -Fqx -- "$source_line" "$zshrc_file" 2>/dev/null; then
         echo "Adding source command for ${zrep_addons} to ${zshrc_file}..."
-        echo -e "\n# Source zrep addons\nsource \"${zrep_addons}\"" >> "${zshrc_file}"
+        printf '\n# Source zrep addons\n%s\n' "$source_line" >> "$zshrc_file"
     fi
 
-    # Install default theme if not present
     if [[ ! -f "${install_dir}/themes/classic" ]]; then
         echo "Installing the Classic theme to ${install_dir}/themes"
-        if ! zrep_global_downloader https://git.kekepower.com/kekePower/zpi/raw/branch/main/themes/classic -o "${install_dir}/themes/classic"; then
-            echo "Warning: Failed to download classic theme"
+        local bundled_theme="${ZSH_SCRIPT:A:h}/themes/classic"
+        if [[ -f "$bundled_theme" ]]; then
+            cp -- "$bundled_theme" "${install_dir}/themes/classic" || return 1
+        elif ! zrep_global_downloader \
+            "https://raw.githubusercontent.com/kekePower/zpi/main/themes/classic" \
+            "${install_dir}/themes/classic"; then
+            print -u2 -r -- "Warning: Failed to install classic theme; using built-in colors."
         fi
     fi
 
-    # Create a symlink if not in PATH
     local bin_dir="${HOME}/bin"
     if [[ ! -d "${bin_dir}" ]]; then
         mkdir -p "${bin_dir}" && chmod 755 "${bin_dir}" || {
@@ -415,87 +465,202 @@ EOF
         }
     fi
     
-    if [[ -n "${bin_dir}" && ! -f "${bin_dir}/zpi" ]]; then
+    if [[ -n "${bin_dir}" && ! -e "${bin_dir}/zpi" && ! -L "${bin_dir}/zpi" ]]; then
         echo "Creating symlink in ${bin_dir}"
-        ln -sf "$(pwd)/zpi" "${bin_dir}/zpi"
+        ln -s "${ZSH_SCRIPT:A}" "${bin_dir}/zpi"
     fi
 
-    echo -e "\n${base_colors[bold_green]}zpi initialization complete!${base_colors[end]}"
-    if [[ "${PATH}" != *"${bin_dir}"* ]]; then
-        echo -e "\n${base_colors[bold_yellow]}Note:${base_colors[end]} Add ${bin_dir} to your PATH by adding this to your ~/.zshrc:"
+    printf '\n%b\n' "${base_colors[bold_green]}zpi initialization complete!${base_colors[end]}"
+    if [[ -n "$bin_dir" ]] && (( ${path[(Ie)$bin_dir]} == 0 )); then
+        printf '\n%b\n' "${base_colors[bold_yellow]}Note:${base_colors[end]} Add ${bin_dir} to your PATH by adding this to your ~/.zshrc:"
         echo "  export PATH=\"${bin_dir}:\$PATH\""
     fi
-    echo -e "\nTo start using zpi, run: ${base_colors[bold_white]}source ${zshrc_file}${base_colors[end]}"
+    printf '\n%b\n' "To start using zpi, run: ${base_colors[bold_white]}source ${zshrc_file}${base_colors[end]}"
     echo "Then try: ${base_colors[bold_white]}zpi help${base_colors[end]} to see available commands"
 }
 
 function zrep_installed_json() {
+    emulate -L zsh
+    typeset -g installed_json="${config[main_zrep_install_dir]}/installed.json"
 
-    # Check if installed.json exists
-    if [[ ! -f "${config[main_zrep_install_dir]}/installed.json" ]]; then
-        touch ${config[main_zrep_install_dir]}/installed.json
-        zrep_msg debug "\nError: installed.json not found."
-        return 1
-    else
-        installed_json="${config[main_zrep_install_dir]}/installed.json"
-        export installed_json=${installed_json}
+    if [[ ! -f "$installed_json" ]]; then
+        print -r -- '{}' > "$installed_json" || {
+            print -u2 -r -- "Unable to create package state: $installed_json"
+            return 1
+        }
+    elif [[ ! -s "$installed_json" ]]; then
+        print -r -- '{}' > "$installed_json" || return 1
     fi
 
+    jq -e 'type == "object"' "$installed_json" >/dev/null 2>&1 || {
+        print -u2 -r -- "Invalid package state: $installed_json"
+        return 1
+    }
 }
 
-# Function to parse remote JSON data and extract author, script, and version
-# and return the correct download url
+function zrep_validate_package_name() {
+    emulate -L zsh
+    local package_name="$1"
 
+    [[ "$package_name" =~ '^[A-Za-z0-9][A-Za-z0-9_-]*/[A-Za-z0-9][A-Za-z0-9_-]*$' ]] || {
+        zrep_msg debug "Error: Package name must be in 'author/package' format and contain only letters, numbers, underscores, or hyphens."
+        return 1
+    }
+}
+
+function zrep_validate_version() {
+    emulate -L zsh
+    local package_version="$1"
+
+    [[ "$package_version" =~ '^[A-Za-z0-9]+([.][A-Za-z0-9]+)*$' ]] || {
+        zrep_msg debug "Error: Invalid package version '$package_version'."
+        return 1
+    }
+}
+
+function zrep_validate_sha256() {
+    emulate -L zsh
+    local checksum="${1:l}"
+
+    [[ "$checksum" =~ '^[a-f0-9]{64}$' ]] || {
+        zrep_msg debug "Error: Repository returned an invalid SHA-256 checksum."
+        return 1
+    }
+}
+
+function zrep_verify_sha256() {
+    emulate -L zsh
+    local file_name="$1"
+    local expected_checksum="${2:l}"
+    local checksum_output actual_checksum
+
+    zrep_validate_sha256 "$expected_checksum" || return 1
+    if command -v sha256sum >/dev/null 2>&1; then
+        checksum_output=$(sha256sum -- "$file_name") || return 1
+    elif command -v shasum >/dev/null 2>&1; then
+        checksum_output=$(shasum -a 256 -- "$file_name") || return 1
+    else
+        zrep_msg debug "Error: No SHA-256 implementation is available."
+        return 1
+    fi
+
+    actual_checksum="${checksum_output%%[[:space:]]*}"
+    if [[ "${actual_checksum:l}" != "$expected_checksum" ]]; then
+        zrep_msg debug "Error: Package checksum verification failed."
+        return 1
+    fi
+}
+
+# Fetch package metadata as compact JSON so callers do not have to rely on
+# dynamically scoped globals.
 function zrep_parse_remote() {
-    local url="${1}"
-    local package="${2}"
+    emulate -L zsh
+    setopt pipefail
+
+    local url="$1"
+    local package="$2"
     local author_name="${package%%/*}"
     local script_name="${package#*/}"
-    local json_data
+    local json_data package_metadata package_version package_sha256
 
-    # Print the URL being used for debugging
-    echo "Fetching URL: ${url}"
+    zrep_validate_package_name "$package" || return 1
+    json_data=$(zrep_global_downloader "$url") || return 1
+    package_metadata=$(jq -cer \
+        --arg author_name "$author_name" \
+        --arg script_name "$script_name" \
+        '[.authors[] | select(.name == $author_name) | .scripts[] | select(.name == $script_name)][0]
+         | select(.version != null and .sha256 != null)
+         | {version, sha256, dlurl}' \
+        <<< "$json_data") || {
+            zrep_msg debug "Package '$package' has no complete, verifiable repository metadata."
+            return 1
+        }
 
-    # Fetch JSON data from the URL
-    json_data=$(zrep_global_downloader "${url}")
-
-    # Print the fetched JSON data for debugging
-    echo "Fetched JSON data: ${json_data}"
-
-    # Directly extract the details based on author_name and script_name
-    version=$(echo "${json_data}" | jq -r --arg author_name "$author_name" --arg script_name "$script_name" '.authors[] | select(.name==$author_name) | .scripts[] | select(.name==$script_name) | .version')
-
-    # Check if the dlurl and version are found
-    if [[ -n "$version" ]]; then
-        export version
-    else
-        zrep_msg debug "\nPackage ${package} not found.\n"
-        exit 1
-    fi
+    package_version=$(jq -r '.version' <<< "$package_metadata") || return 1
+    package_sha256=$(jq -r '.sha256' <<< "$package_metadata") || return 1
+    zrep_validate_version "$package_version" || return 1
+    zrep_validate_sha256 "$package_sha256" || return 1
+    print -r -- "$package_metadata"
 }
 
 # Function to write to installed.json after successful install
 function zrep_update_installed_json() {
-    local author="${1}"
-    local script="${2}"
-    local version="${3}"
-    zrep_installed_json
+    emulate -L zsh
+    local author="$1"
+    local script="$2"
+    local version="$3"
+    local temporary_json
 
-    # Ensure the JSON file exists and is not empty, creating an empty object if necessary
-    if [[ ! -f "${installed_json}" ]] || [[ ! -s "${installed_json}" ]]; then
-        echo "{}" > "${installed_json}"
-    fi
+    zrep_installed_json || return 1
+    temporary_json=$(mktemp "${installed_json}.tmp.XXXXXX") || {
+        print -u2 -r -- "Unable to create temporary package state."
+        return 1
+    }
 
-    # Update or add the script entry
-    jq --arg author "$author" --arg script "$script" --arg version "$version" \
+    if ! jq --arg author "$author" --arg script "$script" --arg version "$version" \
 'if has($author) then
     .[$author] |= map(if .script == $script then .version = $version else . end) |
     if .[$author] | all(.script != $script) then .[$author] += [{"script": $script, "version": $version}] else . end
 else
     .[$author] = [{"script": $script, "version": $version}]
-end' "$installed_json" > "$installed_json.tmp" && mv "$installed_json.tmp" "$installed_json"
+end' "$installed_json" > "$temporary_json"; then
+        rm -f -- "$temporary_json"
+        print -u2 -r -- "Unable to update package state."
+        return 1
+    fi
 
-    zrep_msg info "\n - Package '$author/$script' version $version installed/updated successfully."
+    mv -f -- "$temporary_json" "$installed_json" || {
+        rm -f -- "$temporary_json"
+        print -u2 -r -- "Unable to finalize package state."
+        return 1
+    }
+}
+
+function zrep_remove_from_installed_json() {
+    emulate -L zsh
+    local author="$1"
+    local script="$2"
+    local temporary_json
+
+    zrep_installed_json || return 1
+    temporary_json=$(mktemp "${installed_json}.tmp.XXXXXX") || return 1
+
+    if ! jq --arg author "$author" --arg script "$script" '
+        .[$author] = ((.[$author] // []) | map(select(.script != $script))) |
+        if .[$author] == [] then del(.[$author]) else . end
+    ' "$installed_json" > "$temporary_json"; then
+        rm -f -- "$temporary_json"
+        print -u2 -r -- "Unable to update package state."
+        return 1
+    fi
+
+    mv -f -- "$temporary_json" "$installed_json" || {
+        rm -f -- "$temporary_json"
+        return 1
+    }
+}
+
+function zrep_remove_addon_path() {
+    emulate -L zsh
+    local path_to_remove="$1"
+    local addons_file="${config[main_zrep_install_dir]}/.addons"
+    local temporary_addons addon
+    local -a addons=() retained_addons=()
+
+    [[ -f "$addons_file" ]] || return 0
+    source "$addons_file" || return 1
+
+    for addon in "${addons[@]}"; do
+        [[ "$addon" == "$path_to_remove" ]] || retained_addons+=("$addon")
+    done
+    (( ${#retained_addons} == ${#addons} )) && return 0
+
+    addons=("${retained_addons[@]}")
+    temporary_addons=$(mktemp "${addons_file}.tmp.XXXXXX") || return 1
+    typeset -p addons > "$temporary_addons" && mv -f -- "$temporary_addons" "$addons_file" || {
+        rm -f -- "$temporary_addons"
+        return 1
+    }
 }
 
 # Function to list installed packages from installed.json
@@ -550,41 +715,38 @@ function zrep_list_package() {
 }
 
 function zrep_load_config() {
+    emulate -L zsh
 
-    if [[ ! -x $(which jq) ]]; then
-        echo "Error: 'jq' is not installed. Please install jq to continue."
-        exit 1
+    if [[ ! -f "$ZREP_CONFIG" ]]; then
+        print -u2 -r -- "$ZREP_CONFIG not found. Run 'zpi init' to set up."
+        return 1
     fi
 
-    if [[ -f "${ZREP_CONFIG}" ]]; then
-        zini "${ZREP_CONFIG}"
-        zrep_fpath ${config[main_zrep_install_dir]} zrep_load
-    else
-        echo "${ZREP_CONFIG} not found. Run 'zpi init' to set up."
-        exit 1
-    fi
-
+    zrep_read_config "$ZREP_CONFIG" || return 1
+    zrep_check_for_deps || return 1
+    zrep_fpath "${config[main_zrep_install_dir]}" zrep_load || return 1
 }
 
 function zrep_remove_package() {
-    local package_name="${1}"
-    zrep_installed_json
+    emulate -L zsh
+    local package_name="$1"
 
-    local author="${package_name%%/*}"
-    local script="${package_name#*/}"
-
-    # Verify if the package is installed and get its version (if any)
-    local installed_version=$(jq -r --arg author "$author" --arg script "$script" \
-        '.[$author][] | select(.script == $script) | .version' "$installed_json")
-
-    if [[ -z "$installed_version" || "$installed_version" == "null" ]]; then
-        zrep_msg debug "\nError: Package '${package_name}' is not installed."
+    zrep_validate_package_name "$package_name" || return 1
+    if ! zrep_check_if_installed "$package_name"; then
+        zrep_msg debug "\nError: Package '$package_name' is not installed."
         zrep_msg info "Please see 'zpi list' for installed packages."
         return 1
     fi
 
+    local author="${package_name%%/*}"
+    local script="${package_name#*/}"
     local first_letter="${author:0:1:l}"
     local package_dir="${config[main_zrep_install_dir]}/${first_letter}/${author}/${script}"
+    local tmp_root="${config[main_zrep_install_dir]}/tmp"
+    local removal_stage=""
+    local staged_package=""
+    local package_staged=false
+    local state_committed=false
 
     zrep_msg std "\nFound installed package: $package_name, version: $installed_version"
 
@@ -595,146 +757,185 @@ function zrep_remove_package() {
     echo
 
     if [[ "${REPLY}" =~ ^[Yy]$ ]]; then
-        # Remove the package directory from disk
-        if [[ -d "${package_dir}" ]]; then
-            rm -rf "${package_dir}"
-        else
-            zrep_msg debug "Warning: Package directory '${package_dir}' not found."
-        fi
+        mkdir -p "$tmp_root" || return 1
+        removal_stage=$(mktemp -d "${tmp_root}/zpi-remove.XXXXXX") || return 1
+        staged_package="${removal_stage}/package"
 
-        # Remove the package from installed.json
-        jq --arg author "$author" --arg script "$script" \
-          '(.[$author] |= map(select(.script != $script))) |
-           if .[$author] == [] then del(.[$author]) else . end' \
-          "$installed_json" > "$installed_json.tmp" && mv "$installed_json.tmp" "$installed_json"
+        {
+            if [[ -d "$package_dir" ]]; then
+                mv -- "$package_dir" "$staged_package" || return 1
+                package_staged=true
+            fi
 
-        zrep_msg sub "Package '${package_name}' successfully removed."
+            zrep_remove_from_installed_json "$author" "$script" || return 1
+            state_committed=true
+            zrep_remove_addon_path "$package_dir" || \
+                print -u2 -r -- "Warning: Unable to remove the package from the enabled addon list."
+            zrep_msg sub "Package '$package_name' successfully removed."
+        } always {
+            if [[ "$state_committed" == false && "$package_staged" == true && -d "$staged_package" ]]; then
+                if mv -- "$staged_package" "$package_dir"; then
+                    package_staged=false
+                else
+                    print -u2 -r -- "Recovery required: package remains at $staged_package"
+                fi
+            fi
+            if [[ "$state_committed" == true || "$package_staged" == false ]]; then
+                [[ -d "$removal_stage" ]] && rm -rf -- "$removal_stage"
+            fi
+        }
     else
         zrep_msg info "Removal canceled."
     fi
 }
 
 function zrep_check_if_installed() {
-    local package="${1}"
-    zrep_installed_json
+    emulate -L zsh
+    local package="$1"
+
+    zrep_validate_package_name "$package" || return 1
+    zrep_installed_json || return 1
 
     local author_name="${package%%/*}"
     local script_name="${package#*/}"
 
-    # Initialize version to an empty string
     typeset -g installed_version=""
+    installed_version=$(jq -er --arg author "$author_name" --arg script "$script_name" \
+        '[.[$author] // [] | .[] | select(.script == $script) | .version][0] // empty' \
+        "$installed_json" 2>/dev/null) || return 1
 
-    # Check if the package is already installed and retrieve its version
-    installed_version=$(jq -r --arg author "$author_name" --arg script "$script_name" \
-        '.[$author][] | select(.script == $script) | .version' "$installed_json")
-
-    if [[ -n "${installed_version}" && "${installed_version}" != "null" ]]; then
-        # Package is installed, and version is stored in installed_version
-        return 0  # Package is installed
-    else
-        return 1  # Package is not installed
-    fi
+    [[ -n "$installed_version" ]]
 }
 
 function zrep_global_downloader() {
-    local downloadURL="${1}"
-    local outputFile="${2:-}" # Optional, used for downloading files
-    local cmd
-    local retries=5
-    local delay=5
-    local attempt=0
+    emulate -L zsh
+    setopt pipefail
 
-    case ${config[global_downloader]} in
+    local download_url="$1"
+    local output_file="${2:-}"
+    local downloader="${config[global_downloader]}"
+    local user_agent="${ZSH_SCRIPT:t} ${VERSION} (${downloader})"
+    local download_target="-"
+    local temporary_file=""
+    local -a command_args
+
+    [[ "$download_url" == http://* || "$download_url" == https://* ]] || {
+        print -u2 -r -- "Unsupported download URL: $download_url"
+        return 1
+    }
+
+    if [[ -n "$output_file" ]]; then
+        [[ -d "${output_file:h}" ]] || {
+            print -u2 -r -- "Download directory does not exist: ${output_file:h}"
+            return 1
+        }
+        temporary_file="${output_file}.part.$$.$RANDOM"
+        download_target="$temporary_file"
+    fi
+
+    case "$downloader" in
         curl)
-            if [[ -n $outputFile ]]; then
-                cmd="curl -s -L -A \"${ZSH_SCRIPT:t} ${VERSION} (curl)\" -w \"%{http_code}\" -o \"$outputFile\" \"$downloadURL\""
-            else
-                cmd="curl -s -L -A \"${ZSH_SCRIPT:t} ${VERSION} (curl)\" -w \"%{http_code}\" \"$downloadURL\""
-            fi
+            command_args=(
+                curl
+                --fail
+                --silent
+                --show-error
+                --location
+                --retry 4
+                --retry-delay 1
+                --connect-timeout 10
+                --max-time 120
+                --user-agent "$user_agent"
+            )
+            [[ -n "$output_file" ]] && command_args+=(--output "$download_target")
+            command_args+=(-- "$download_url")
             ;;
         wget|wget2)
-            if [[ -n $outputFile ]]; then
-                cmd="${config[global_downloader]} -q -L -U \"${ZSH_SCRIPT:t} ${VERSION} (${config[global_downloader]})\" -O \"$outputFile\" \"$downloadURL\""
-            else
-                cmd="${config[global_downloader]} -q -L -U \"${ZSH_SCRIPT:t} ${VERSION} (${config[global_downloader]})\" \"$downloadURL\""
-            fi
+            command_args=(
+                "$downloader"
+                -q
+                -t 5
+                -T 20
+                -U "$user_agent"
+                -O "$download_target"
+                -- "$download_url"
+            )
             ;;
         *)
-            echo "Unsupported downloader."
+            print -u2 -r -- "Unsupported downloader: $downloader"
             return 1
             ;;
     esac
 
-    while (( ++attempt <= retries )); do
-        if [[ ${config[global_downloader]} == "curl" ]]; then
-            local response
-            response=$(eval $cmd)
-            local http_status="${response: -3}"
-            local json_data="${response:0: -3}"
-            if [[ $http_status -eq 200 ]]; then
-                [[ -z $outputFile ]] && echo "$json_data"
-                return 0
-            else
-                echo "HTTP Status: $http_status"
-                return 1
-            fi
-        else
-            eval $cmd
-            exit_status=$?
-            if [[ $exit_status -eq 0 ]]; then
-                [[ -n $outputFile ]] && cat "$outputFile"
-                return 0
-            fi
-        fi
-        sleep $delay
-    done
-    echo "Download failed after $retries attempts."
-    return 1
+    if ! command "${command_args[@]}"; then
+        [[ -n "$temporary_file" ]] && rm -f -- "$temporary_file"
+        print -u2 -r -- "Download failed: $download_url"
+        return 1
+    fi
+
+    if [[ -n "$temporary_file" ]]; then
+        mv -f -- "$temporary_file" "$output_file" || {
+            rm -f -- "$temporary_file"
+            print -u2 -r -- "Unable to finalize download: $output_file"
+            return 1
+        }
+    fi
 }
 
 function zrep_process_updates() {
-    for package in ${(k)updatesAvailable}; do
-        local updateDetails=(${(s/|/)updatesAvailable[${package}]})
-        local author=${updateDetails[1]}
-        local script=${updateDetails[2]}
-        local version=${updateDetails[3]}
-        echo "Updating ${author}/${script} to version ${version}..."
-        zrep_install_package u "${author}/${script}" "${version}"
+    emulate -L zsh
+    local package package_version expected_sha256
+    local -a update_details
+
+    for package in ${(ok)updatesAvailable}; do
+        update_details=("${(@s:|:)updatesAvailable[$package]}")
+        package_version="${update_details[1]}"
+        expected_sha256="${update_details[2]}"
+        echo "Updating $package to version $package_version..."
+        zrep_install_package u "$package" "$package_version" "$expected_sha256" || return 1
     done
 }
 
 typeset -A updatesAvailable
 function zrep_check_for_updates() {
+    emulate -L zsh
+    autoload -Uz is-at-least
 
-    # Now using a zrep API to fetch the JSON for checking for updates. This _may_ change in the
-    # future if the load on the DB gets too high.
-    local remoteFile="${config[global_repo_url]}/getver.php"
-    # local localFile="${config[main_zrep_install_dir]}/installed.json"
-    zrep_installed_json
-    local remotePackages=$(zrep_global_downloader "${remoteFile}")
+    local remote_file="${config[global_repo_url]}/getver.php"
+    local remote_packages authors_scripts entry author rest script installed_version
+    local remote_entry remote_version remote_sha256
 
-    # Reset global variables
+    zrep_installed_json || return 1
+    remote_packages=$(zrep_global_downloader "$remote_file") || return 1
     updatesAvailable=()
-    typeset -g updates=false # Global declaration, initializes to false
+    typeset -g updates=false
 
-    # Process updates
-    local authorsScripts=$(jq -r '. | to_entries[] | .key as $author | .value[] | "\($author)/\(.script):\(.version)"' "$installed_json")
+    authors_scripts=$(jq -r 'to_entries[] | .key as $author | .value[] | "\($author)/\(.script):\(.version)"' "$installed_json") || {
+        zrep_msg debug "Unable to read installed package versions."
+        return 1
+    }
 
-    for entry in ${(f)authorsScripts}; do
-        local author="${entry%%/*}"
-        local rest="${entry#*/}"
-        local script="${rest%%:*}"
-        local installed_version="${rest##*:}"
+    for entry in ${(f)authors_scripts}; do
+        author="${entry%%/*}"
+        rest="${entry#*/}"
+        script="${rest%%:*}"
+        installed_version="${rest##*:}"
 
-        local remote_version=$(jq -r --arg author "$author" --arg script "$script" \
-                               '.authors[] | select(.name==$author) | .scripts[] | select(.name==$script) | .version' <<<"$remotePackages")
+        remote_entry=$(jq -cer --arg author "$author" --arg script "$script" \
+            '[.authors[] | select(.name == $author) | .scripts[] | select(.name == $script)][0] // empty' \
+            <<< "$remote_packages") || continue
+        remote_version=$(jq -r '.version' <<< "$remote_entry") || continue
 
-        if [[ "${remote_version}" > "${installed_version}" ]]; then
-            # updatesAvailable[${author}/${script}]="${remote_version}"
-            # Store author, script, and version in a single string, separated by "|"
-            updatesAvailable[${author}/${script}]="${author}|${script}|${remote_version}"
-            zrep_msg info "\n${author}/${script} can be updated from ${installed_version} to ${remote_version}"
-            updates=true # Mark that updates are available
+        if [[ "$remote_version" != "$installed_version" ]] && \
+           is-at-least "$installed_version" "$remote_version"; then
+            remote_sha256=$(jq -er '.sha256' <<< "$remote_entry") || {
+                zrep_msg debug "Update metadata for '${author}/${script}' has no checksum."
+                return 1
+            }
+            zrep_validate_sha256 "$remote_sha256" || return 1
+            updatesAvailable[${author}/${script}]="${remote_version}|${remote_sha256:l}"
+            zrep_msg info "\n${author}/${script} can be updated from $installed_version to $remote_version"
+            updates=true
         fi
     done
 
@@ -745,20 +946,22 @@ function zrep_check_for_updates() {
 }
 
 function zrep_update_package() {
-    local specificPackage=${1}
-    zrep_check_for_updates
+    emulate -L zsh
+    local specific_package="$1"
+    local package_version expected_sha256
+    local -a update_details
 
-    if [[ -n "${specificPackage}" ]]; then
-        # Logic for updating a specific package
-        # Assuming specificPackage format is "author/script"
-        local version=${updatesAvailable[${specificPackage}]}
-        if [[ -n "$version" ]]; then
-            local author="${specificPackage%%/*}"
-            local script="${specificPackage#*/}"
-            local install_pkg="${author}/${script}"
-            zrep_install_package u ${install_pkg}
+    zrep_check_for_updates || return 1
+
+    if [[ -n "$specific_package" ]]; then
+        zrep_validate_package_name "$specific_package" || return 1
+        if [[ -n "${updatesAvailable[$specific_package]}" ]]; then
+            update_details=("${(@s:|:)updatesAvailable[$specific_package]}")
+            package_version="${update_details[1]}"
+            expected_sha256="${update_details[2]}"
+            zrep_install_package u "$specific_package" "$package_version" "$expected_sha256"
         else
-            zrep_msg info "\nNo update available for ${specificPackage}."
+            zrep_msg info "\nNo update available for $specific_package."
         fi
     else
         if [[ ${updates} == "true" ]]; then
@@ -794,55 +997,212 @@ function zrep_download_package() {
     fi
 }
 
-# Function to install a package by unzipping it to ${config[main_zrep_install_dir]}
+function zrep_validate_archive() {
+    emulate -L zsh
+    setopt extendedglob pipefail
+
+    local archive_file="$1"
+    local expected_prefix="$2"
+    local entries_text listing line entry normalized segment mode
+    local -a entries fields segments
+    local entry_count=0
+    local unpacked_bytes=0
+    local max_entries=200
+    local max_unpacked_bytes=$(( 10 * 1024 * 1024 ))
+
+    entries_text=$(unzip -Z1 "$archive_file") || {
+        zrep_msg debug "Error: Package archive cannot be read."
+        return 1
+    }
+    entries=("${(@f)entries_text}")
+    (( ${#entries} )) || {
+        zrep_msg debug "Error: Package archive is empty."
+        return 1
+    }
+
+    for entry in "${entries[@]}"; do
+        [[ "$entry" != /* && "$entry" != *\\* ]] || {
+            zrep_msg debug "Error: Package archive contains an unsafe path."
+            return 1
+        }
+
+        normalized="${entry%/}"
+        [[ "$normalized" == "$expected_prefix" || \
+           "$normalized" == "$expected_prefix"/* || \
+           ( "$entry" == */ && "$expected_prefix" == "$normalized"/* ) ]] || {
+            zrep_msg debug "Error: Archive entry is outside the package directory: $entry"
+            return 1
+        }
+
+        segments=("${(@s:/:)normalized}")
+        for segment in "${segments[@]}"; do
+            [[ -n "$segment" && "$segment" != '.' && "$segment" != '..' ]] || {
+                zrep_msg debug "Error: Package archive contains an unsafe path component."
+                return 1
+            }
+        done
+    done
+
+    listing=$(LC_ALL=C zipinfo -l "$archive_file") || {
+        zrep_msg debug "Error: Package archive metadata cannot be read."
+        return 1
+    }
+
+    while IFS= read -r line; do
+        [[ "$line" == [-dl]* ]] || continue
+        fields=(${=line})
+        mode="${fields[1]}"
+        case "${mode[1]}" in
+            -|d) ;;
+            *)
+                zrep_msg debug "Error: Package archive contains a link or unsupported entry type."
+                return 1
+                ;;
+        esac
+
+        [[ "${fields[4]}" == <-> ]] || {
+            zrep_msg debug "Error: Package archive contains invalid size metadata."
+            return 1
+        }
+        (( unpacked_bytes += fields[4] ))
+        (( ++entry_count ))
+    done <<< "$listing"
+
+    (( entry_count == ${#entries} )) || {
+        zrep_msg debug "Error: Package archive entry metadata is inconsistent."
+        return 1
+    }
+    (( entry_count <= max_entries )) || {
+        zrep_msg debug "Error: Package archive contains too many entries."
+        return 1
+    }
+    (( unpacked_bytes <= max_unpacked_bytes )) || {
+        zrep_msg debug "Error: Package archive expands beyond the 10 MiB limit."
+        return 1
+    }
+}
+
+# Install through a staging directory, then atomically replace the package
+# directory. If updating installed.json fails, the previous package is restored.
 
 function zrep_install_package() {
+    emulate -L zsh
+    setopt pipefail
 
-    if [[ ${1} == "u" ]]; then
-        updates=true
-        local package=${2}
-        #echo "zrep_install_package: package=$package"
+    local package package_version expected_sha256 package_metadata remote_version remote_sha256
+    local update_mode=false
+
+    if [[ "$1" == "u" ]]; then
+        update_mode=true
+        package="$2"
+        package_version="${3:-}"
+        expected_sha256="${4:-}"
     else
-        updates=false
-        local package="${1}"
-        # Ensure package name is in 'author/package' format
-        if [[ ! "${package}" =~ ^.+/[^/]+$ ]]; then
-            zrep_msg debug "\nError: Package name must be in 'author/package' format."
-            return 1
-        fi
-        # Call zrep_check_if_installed to check if the package is already installed
-        if zrep_check_if_installed "${package}"; then
-            zrep_msg debug "\nPackage ${package} is already installed."
+        package="$1"
+    fi
+
+    zrep_validate_package_name "$package" || return 1
+
+    if [[ "$update_mode" == false ]]; then
+        if zrep_check_if_installed "$package"; then
+            zrep_msg debug "\nPackage '$package' is already installed."
             zrep_msg info "Use 'zpi list' to see installed packages."
             return 0
         fi
-
-        zrep_parse_remote "${config[global_repo_url]}/getver.php?p=${package}" ${package}
     fi
 
-    local tmpDir="${config[main_zrep_install_dir]}/tmp"
-    mkdir -p "${tmpDir}"
+    if [[ -z "$package_version" || -z "$expected_sha256" ]]; then
+        package_metadata=$(zrep_parse_remote \
+            "${config[global_repo_url]}/getver.php?p=${package}" \
+            "$package") || return 1
+        remote_version=$(jq -r '.version' <<< "$package_metadata") || return 1
+        remote_sha256=$(jq -r '.sha256' <<< "$package_metadata") || return 1
 
-    author="${package%/*}"
-    script="${package#*/}"
+        if [[ -n "$package_version" && "$package_version" != "$remote_version" ]]; then
+            zrep_msg debug "Error: Repository metadata changed while preparing the update."
+            return 1
+        fi
+        package_version="$remote_version"
+        expected_sha256="$remote_sha256"
+    fi
+    zrep_validate_version "$package_version" || return 1
+    zrep_validate_sha256 "$expected_sha256" || return 1
 
-    local zipFile="${tmpDir}/${author}-${script}-${version}.zip"
-    local dlurl="${config[global_repo_url]}/download/${package}/${version}"
-    echo "Download URL: ${dlurl}" # Print the download URL for debugging
-    if ! zrep_download_package "${zipFile}" "${dlurl}"; then
-        zrep_msg debug "\nError: Failed to download the package."
+    local author="${package%%/*}"
+    local script="${package#*/}"
+    local first_letter="${author[1]:l}"
+    local install_dir="${config[main_zrep_install_dir]}"
+    local expected_prefix="${first_letter}/${author}/${script}"
+    local target_dir="${install_dir}/${expected_prefix}"
+    local target_parent="${target_dir:h}"
+    local tmp_root="${install_dir}/tmp"
+    local stage_dir archive_file extraction_root staged_package
+    local incoming_dir="${target_dir}.incoming.$$.$RANDOM"
+    local backup_dir="${target_dir}.backup.$$.$RANDOM"
+    local download_url="${config[global_repo_url]}/download/${package}/${package_version}"
+    local had_existing=false
+    local replacement_installed=false
+    local state_committed=false
+
+    [[ "$install_dir" == /* && "$install_dir" != '/' && "$target_dir" == "$install_dir"/* ]] || {
+        zrep_msg debug "Error: Unsafe installation directory."
         return 1
-    fi
+    }
 
-    unzip -q -o "${zipFile}" -d "${config[main_zrep_install_dir]}"
-    if [[ $? -ne 0 ]]; then
-        zrep_msg debug "\nError: Failed to unzip the package."
+    mkdir -p "$tmp_root" "$target_parent" || return 1
+    stage_dir=$(mktemp -d "${tmp_root}/zpi-install.XXXXXX") || {
+        zrep_msg debug "Error: Unable to create installation staging directory."
         return 1
-    else
-        zrep_update_installed_json "${author}" "${script}" "${version}"
-    fi
+    }
+    archive_file="${stage_dir}/package.zip"
+    extraction_root="${stage_dir}/extracted"
+    staged_package="${extraction_root}/${expected_prefix}"
 
-    rm "${zipFile}"
+    {
+        mkdir -p "$extraction_root" || return 1
+        zrep_download_package "$archive_file" "$download_url" || return 1
+        zrep_verify_sha256 "$archive_file" "$expected_sha256" || return 1
+        zrep_validate_archive "$archive_file" "$expected_prefix" || return 1
+
+        unzip -q "$archive_file" -d "$extraction_root" || {
+            zrep_msg debug "Error: Failed to extract package archive."
+            return 1
+        }
+
+        [[ -f "${staged_package}/${script}" ]] || {
+            zrep_msg debug "Error: Package does not contain its expected '$script' function."
+            return 1
+        }
+        [[ -z "$(find "$extraction_root" -type l -print -quit)" ]] || {
+            zrep_msg debug "Error: Extracted package contains a symbolic link."
+            return 1
+        }
+
+        mv -- "$staged_package" "$incoming_dir" || return 1
+        if [[ -e "$target_dir" ]]; then
+            mv -- "$target_dir" "$backup_dir" || return 1
+            had_existing=true
+        fi
+        mv -- "$incoming_dir" "$target_dir" || return 1
+        replacement_installed=true
+
+        zrep_update_installed_json "$author" "$script" "$package_version" || return 1
+        state_committed=true
+        zrep_msg info "\nPackage '$package' version $package_version installed successfully."
+    } always {
+        if [[ "$state_committed" == false ]]; then
+            [[ "$replacement_installed" == true ]] && rm -rf -- "$target_dir"
+            if [[ "$had_existing" == true && -d "$backup_dir" && ! -e "$target_dir" ]]; then
+                mv -- "$backup_dir" "$target_dir" || \
+                    print -u2 -r -- "Recovery required: previous package remains at $backup_dir"
+            fi
+        fi
+        [[ -e "$incoming_dir" ]] && rm -rf -- "$incoming_dir"
+        if [[ "$state_committed" == true && -e "$backup_dir" ]]; then
+            rm -rf -- "$backup_dir"
+        fi
+        [[ -d "$stage_dir" ]] && rm -rf -- "$stage_dir"
+    }
 }
 
 # Function to parse installed.json
@@ -854,15 +1214,19 @@ function zrep_parse_installed_json() {
 }
 
 function zrep_parse_package_name() {
-    package_name="${1}"
-    zrep_installed_json
-    author="${package_name%/*}"
-    script="${package_name#*/}"
-    local first_letter="${author:0:1:l}"
-    addon_path="${config[main_zrep_install_dir]}/${first_letter}/${author}/${script}"
+    emulate -L zsh
+    local package_name="$1"
 
-    # Check if the package is installed
-    if ! jq -e --arg author "$author" --arg script "$script" '.[$author] | any(.script == $script)' "${installed_json}" &>/dev/null; then
+    zrep_validate_package_name "$package_name" || return 1
+    zrep_installed_json || return 1
+
+    local author="${package_name%%/*}"
+    local script="${package_name#*/}"
+    local first_letter="${author:0:1:l}"
+    typeset -g addon_path="${config[main_zrep_install_dir]}/${first_letter}/${author}/${script}"
+
+    if ! jq -e --arg author "$author" --arg script "$script" \
+        '(.[$author] // []) | any(.script == $script)' "$installed_json" &>/dev/null; then
         zrep_msg debug "\nError: Package '${package_name}' is not installed."
         return 1
     fi
@@ -870,7 +1234,7 @@ function zrep_parse_package_name() {
 
 function zrep_enable() {
     local package_name="${1}"
-    zrep_parse_package_name "${package_name}"
+    zrep_parse_package_name "${package_name}" || return 1
 
     # Initialize addons array if .zrep_addons does not exist
     if [ ! -f "${config[main_zrep_install_dir]}/.addons" ]; then
@@ -898,13 +1262,13 @@ function zrep_enable() {
     addons+=("${addon_path}")
 
     # Reconstruct .zrep_addons file with the updated addons array
-    {
-        echo "addons=("
-        for addon in "${addons[@]}"; do
-            echo "  '${addon}'"
-        done
-        echo ")"
-    } > "${config[main_zrep_install_dir]}/.addons"
+    local addons_file="${config[main_zrep_install_dir]}/.addons"
+    local temporary_addons
+    temporary_addons=$(mktemp "${addons_file}.tmp.XXXXXX") || return 1
+    typeset -p addons > "$temporary_addons" && mv -f -- "$temporary_addons" "$addons_file" || {
+        rm -f -- "$temporary_addons"
+        return 1
+    }
 
     zrep_msg info "\nPackage '${package_name}' has been enabled and added to fpath."
     zrep_msg info "You may have to run 'source ~/.zrep_addons' to get access to it."
@@ -912,7 +1276,7 @@ function zrep_enable() {
 
 function zrep_disable() {
     local package_name="${1}"
-    zrep_parse_package_name "${package_name}"
+    zrep_parse_package_name "${package_name}" || return 1
 
     # Initialize addons array if .zrep_addons does not exist
     if [ ! -f "${config[main_zrep_install_dir]}/.addons" ]; then
@@ -943,13 +1307,14 @@ function zrep_disable() {
     fi
 
     # Reconstruct .zrep_addons file with the new addons array
-    {
-        echo "addons=("
-        for addon in "${new_addons[@]}"; do
-            echo "  '${addon}'"
-        done
-        echo ")"
-    } > ${config[main_zrep_install_dir]}/.addons
+    addons=("${new_addons[@]}")
+    local addons_file="${config[main_zrep_install_dir]}/.addons"
+    local temporary_addons
+    temporary_addons=$(mktemp "${addons_file}.tmp.XXXXXX") || return 1
+    typeset -p addons > "$temporary_addons" && mv -f -- "$temporary_addons" "$addons_file" || {
+        rm -f -- "$temporary_addons"
+        return 1
+    }
 
     zrep_msg info "\nPackage '${package_name}' has been disabled and removed from fpath."
     zrep_msg info "You may have to run 'source ~/.zrep_addons' to remove it from your shell."
@@ -1021,68 +1386,137 @@ function zrep_read_usage() {
     fi
 }
 
+function zrep_acquire_transaction_lock() {
+    emulate -L zsh
+    local install_dir="${config[main_zrep_install_dir]}"
+    local lock_dir="${install_dir}/.zpi.lock"
+    local owner_file="${lock_dir}/pid"
+    local lock_owner=""
+    local -i attempt
+
+    typeset -g ZREP_TRANSACTION_LOCK=""
+    for attempt in {1..100}; do
+        if mkdir "$lock_dir" 2>/dev/null; then
+            if ! print -r -- "$$" > "$owner_file"; then
+                rmdir "$lock_dir" 2>/dev/null
+                return 1
+            fi
+            ZREP_TRANSACTION_LOCK="$lock_dir"
+            return 0
+        fi
+
+        if [[ -r "$owner_file" ]]; then
+            lock_owner=$(<"$owner_file")
+            if [[ "$lock_owner" == <-> ]] && ! kill -0 "$lock_owner" 2>/dev/null; then
+                rm -f -- "$owner_file"
+                rmdir "$lock_dir" 2>/dev/null
+                continue
+            fi
+        fi
+        sleep 0.1
+    done
+
+    zrep_msg debug "Another zpi package operation is still running."
+    return 1
+}
+
+function zrep_release_transaction_lock() {
+    emulate -L zsh
+    local lock_dir="${ZREP_TRANSACTION_LOCK:-}"
+    local expected_lock="${config[main_zrep_install_dir]}/.zpi.lock"
+    local owner_file lock_owner
+
+    [[ -n "$lock_dir" && "$lock_dir" == "$expected_lock" && -d "$lock_dir" ]] || return 0
+    owner_file="${lock_dir}/pid"
+    lock_owner=$(<"$owner_file" 2>/dev/null)
+    [[ "$lock_owner" == "$$" ]] || return 1
+
+    rm -f -- "$owner_file" && rmdir "$lock_dir"
+    ZREP_TRANSACTION_LOCK=""
+}
+
 function main() {
+    emulate -L zsh
+    local command_name="${1:-help}"
 
+    case "$command_name" in
+        init)
+            zrep_main_version_string
+            zrep_init
+            return $?
+            ;;
+        version|-v|--version)
+            zrep_main_version_string
+            zrep_version
+            return $?
+            ;;
+        help|-h|--help)
+            zrep_main_version_string
+            zrep_help
+            return $?
+            ;;
+    esac
+
+    zrep_load_config || return 1
+    zrep_load_theme "${config[global_theme]}" || return 1
     zrep_main_version_string
-
-    if [[ ${1} != "init" ]]; then
-        zrep_load_config ${1}
-        zrep_load_theme ${config[global_theme]}
-    fi
 
     # Check if the second argument is "help" and the first argument is not empty
     if [[ "${2}" == "help" && -n "${1}" ]]; then
         zrep_read_usage "${1}"
-        exit
+        return $?
     fi
 
-    # Example command handling structure
-    case "${1}" in
-        init)
-    	    zrep_init
-            zrep_check_for_deps
-    	    exit
-            ;;
-        search | s | find)
-            zrep_search "${@:2}"
-            ;;
-        install | i)
-            zrep_install_package ${2}
-            ;;
-        remove | delete | rm | del)
-            # Parse the command argument to extract the package name
-            zrep_remove_package_name="${2:-}"
-            if [[ -z "${zrep_remove_package_name}" ]]; then
-                zrep_msg info "\nUsage: zpi ${1} author/package"
-            else
-                zrep_remove_package "${zrep_remove_package_name}"
-            fi
-            ;;
-        update | u)
-            zrep_update_package ${2}
-            ;;
-        version | -v | --version)
-            zrep_version
-            ;;
-        list)
-            zrep_list_installed_packages
-            ;;
-        help | -h | --help)
-            zrep_help
-            ;;
-        enable)
-            zrep_enable ${2}
-            ;;
-        disable)
-            zrep_disable ${2}
-            ;;
-        info)
-            zrep_package_info ${2}
-            ;;
-        *)
-            zrep_help
+    local lock_acquired=false
+    local command_status=0
+    case "$command_name" in
+        install|i|remove|delete|rm|del|update|u|enable|disable)
+            zrep_acquire_transaction_lock || return 1
+            lock_acquired=true
             ;;
     esac
+
+    {
+        case "$command_name" in
+            search|s|find)
+                zrep_search "${@:2}"
+                ;;
+            install|i)
+                zrep_install_package "${2:-}"
+                ;;
+            remove|delete|rm|del)
+                if [[ -z "${2:-}" ]]; then
+                    zrep_msg info "\nUsage: zpi ${1} author/package"
+                    command_status=1
+                else
+                    zrep_remove_package "$2"
+                fi
+                ;;
+            update|u)
+                zrep_update_package "${2:-}"
+                ;;
+            list)
+                zrep_list_installed_packages
+                ;;
+            enable)
+                zrep_enable "${2:-}"
+                ;;
+            disable)
+                zrep_disable "${2:-}"
+                ;;
+            info)
+                zrep_package_info "${2:-}"
+                ;;
+            *)
+                zrep_help
+                ;;
+        esac
+        local case_status=$?
+        (( command_status == 0 )) && command_status=$case_status
+    } always {
+        [[ "$lock_acquired" == true ]] && zrep_release_transaction_lock
+    }
+    return $command_status
 }
 
 # Call main with all passed arguments
