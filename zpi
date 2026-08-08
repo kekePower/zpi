@@ -2,7 +2,7 @@
 
 setopt extendedglob
 
-VERSION="0.1.0" # Sat-2025-05-18
+VERSION="0.2.0" # Sun-2026-08-09
 ZREP="Zrep Package Installer"
 # Define the default path to .zreprc
 ZREP_CONFIG="${HOME}/.zreprc"
